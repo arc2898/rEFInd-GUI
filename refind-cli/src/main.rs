@@ -465,7 +465,10 @@ async fn cmd_entry(command: EntryCommands) -> anyhow::Result<()> {
             if !entries.iter().any(|entry| entry.boot_num == boot_num) {
                 anyhow::bail!("UEFI boot entry Boot{:04X} does not exist", boot_num);
             }
-            let mut order: Vec<u16> = entries.iter().map(|entry| entry.boot_num).collect();
+            let mut order = manager.get_boot_order().await?;
+            if order.is_empty() {
+                order = entries.iter().filter(|entry| entry.is_active).map(|entry| entry.boot_num).collect();
+            }
             order.retain(|number| *number != boot_num);
             order.insert(0, boot_num);
             manager.set_boot_order(&order).await?;

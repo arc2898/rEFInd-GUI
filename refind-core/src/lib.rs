@@ -766,6 +766,12 @@ impl std::fmt::Display for RefindConfig {
     }
 }
 
+fn parse_efi_boot_order(output: &str) -> Vec<u16> {
+    output.lines().find_map(|line| line.trim().strip_prefix("BootOrder:"))
+        .map(|order| order.split(',').filter_map(|item| u16::from_str_radix(item.trim(), 16).ok()).collect())
+        .unwrap_or_default()
+}
+
 fn parse_efibootmgr_output(output: &str) -> Vec<BootEntry> {
     output.lines().filter_map(|line| {
         let rest = line.trim().strip_prefix("Boot")?;
@@ -842,6 +848,15 @@ impl EspManager {
             anyhow::bail!("efibootmgr failed: {}", String::from_utf8_lossy(&output.stderr).trim());
         }
         Ok(parse_efibootmgr_output(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    pub async fn get_boot_order(&self) -> anyhow::Result<Vec<u16>> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("UEFI boot-order discovery is supported on Linux only"); }
+        let output = std::process::Command::new("efibootmgr").output()?;
+        if !output.status.success() {
+            anyhow::bail!("efibootmgr failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(parse_efi_boot_order(&String::from_utf8_lossy(&output.stdout)))
     }
 
     pub async fn set_boot_order(&mut self, order: &[u16]) -> anyhow::Result<()> {
@@ -1045,7 +1060,7 @@ impl SbctlManager {
         if !output.status.success() { anyhow::bail!("sbctl status failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
         let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
         Ok(SbctlStatus {
-            installed: true,
+            installed: text.lines().any(|line| line.contains("installed") && !line.contains("not installed") && !line.contains("✘")),
             setup_mode: text.lines().any(|line| line.contains("setup mode") && (line.contains("enabled") || line.contains("true"))),
             secure_boot: text.lines().any(|line| line.contains("secure boot") && (line.contains("enabled") || line.contains("true"))),
         })
@@ -1172,6 +1187,7 @@ mod tests {
         assert_eq!(entries[1].boot_num, 2);
         assert!(entries[1].is_active);
         assert!(entries[1].path.contains("refind_x64.efi"));
+        assert_eq!(parse_efi_boot_order(output), vec![2, 1]);
     }
 
     #[test]
