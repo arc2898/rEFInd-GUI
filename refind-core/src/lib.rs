@@ -312,7 +312,7 @@ pub struct KernelInfo {
     pub vmlinuz: PathBuf,
     pub initramfs: Vec<InitramfsEntry>,
     pub fallback_initramfs: Option<PathBuf>,
-    pub is_signed: bool,
+    pub is_signed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -338,8 +338,8 @@ impl Default for InitramfsType {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SecureBootStatus {
     pub state: SecureBootState,
-    pub setup_mode: bool,
-    pub secure_boot_enabled: bool,
+    pub setup_mode: Option<bool>,
+    pub secure_boot_enabled: Option<bool>,
     pub pk: Option<String>,
     pub kek: Vec<String>,
     pub db: Vec<String>,
@@ -925,7 +925,7 @@ impl KernelManager {
                     vmlinuz,
                     initramfs,
                     fallback_initramfs,
-                    is_signed: false,
+                    is_signed: None,
                 });
             }
         }
@@ -947,7 +947,7 @@ impl KernelManager {
                 vmlinuz: candidate,
                 initramfs,
                 fallback_initramfs,
-                is_signed: false,
+                is_signed: None,
             });
         }
 
@@ -963,8 +963,8 @@ impl MokManager {
 
     pub async fn get_status(&self) -> anyhow::Result<SecureBootStatus> {
         let secure_boot = read_secure_boot_enabled();
-        let setup_mode = read_efi_variable("SetupMode").and_then(|value| value.first().copied()).map(|value| value == 1).unwrap_or(false);
-        let state = if setup_mode {
+        let setup_mode = read_efi_variable("SetupMode").and_then(|value| value.first().copied()).map(|value| value == 1);
+        let state = if setup_mode == Some(true) {
             SecureBootState::SetupMode
         } else {
             match secure_boot {
@@ -982,7 +982,7 @@ impl MokManager {
         Ok(SecureBootStatus {
             state,
             setup_mode,
-            secure_boot_enabled: secure_boot.unwrap_or(false),
+            secure_boot_enabled: secure_boot,
             pk: read_efi_variable("PK").map(|_| "enrolled".to_owned()),
             kek: read_efi_variable("KEK").map(|_| vec!["present".to_owned()]).unwrap_or_default(),
             db: read_efi_variable("db").map(|_| vec!["present".to_owned()]).unwrap_or_default(),
@@ -994,16 +994,16 @@ impl MokManager {
     pub async fn enroll_key(&self, key: &Path, _password: &str) -> anyhow::Result<()> {
         if std::env::consts::OS != "linux" { anyhow::bail!("MOK enrollment is supported on Linux only"); }
         if !key.is_file() { anyhow::bail!("MOK certificate does not exist: {}", key.display()); }
-        let output = std::process::Command::new("mokutil").arg("--import").arg(key).output()?;
-        if !output.status.success() { anyhow::bail!("mokutil --import failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
+        let status = std::process::Command::new("mokutil").arg("--import").arg(key).status()?;
+        if !status.success() { anyhow::bail!("mokutil --import failed; check the interactive prompt and system logs"); }
         Ok(())
     }
 
     pub async fn delete_key(&self, key: &Path, _password: &str) -> anyhow::Result<()> {
         if std::env::consts::OS != "linux" { anyhow::bail!("MOK deletion is supported on Linux only"); }
         if !key.is_file() { anyhow::bail!("MOK certificate does not exist: {}", key.display()); }
-        let output = std::process::Command::new("mokutil").arg("--delete").arg(key).output()?;
-        if !output.status.success() { anyhow::bail!("mokutil --delete failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
+        let status = std::process::Command::new("mokutil").arg("--delete").arg(key).status()?;
+        if !status.success() { anyhow::bail!("mokutil --delete failed; check the interactive prompt and system logs"); }
         Ok(())
     }
 

@@ -300,7 +300,11 @@ async fn cmd_info() -> anyhow::Result<()> {
     println!("Kernel: {} ({})", info.kernel_release, info.kernel_version);
     println!("Architecture: {}", info.architecture);
     println!("Boot Mode: {:?}", info.boot_mode);
-    println!("Secure Boot: {:?}", info.secure_boot);
+    println!("Secure Boot: {}", match info.secure_boot {
+        Some(true) => "Enabled",
+        Some(false) => "Disabled",
+        None => "Unknown (firmware state unavailable)",
+    });
     println!("Distro: {} {} ({})",
         info.distro.as_deref().unwrap_or("Unknown"),
         info.distro_version.as_deref().unwrap_or(""),
@@ -345,10 +349,10 @@ async fn cmd_esp(command: EspCommands) -> anyhow::Result<()> {
         EspCommands::List => {
             println!("=== ESP Partitions ===");
             for esp in &esps {
-                println!("  {}p{} - {:.1} MB free / {:.1} MB total {} {}",
+                println!("  {} (partition {}) - {:.1} MB total; free space: {} {} {}",
                     esp.device, esp.partition_number,
-                    esp.free_bytes as f64 / 1e6,
                     esp.size_bytes as f64 / 1e6,
+                    if esp.free_bytes == 0 { "unknown".to_owned() } else { format!("{:.1} MB", esp.free_bytes as f64 / 1e6) },
                     if esp.is_system_esp { "[SYSTEM]" } else { "" },
                     if esp.has_refind { "[REFIND]" } else { "" }
                 );
@@ -390,48 +394,84 @@ async fn cmd_esp(command: EspCommands) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn normalize_efi_loader_path(loader: &str) -> anyhow::Result<String> {
+    let normalized = loader.trim().replace('/', "\\");
+    let upper = normalized.to_ascii_uppercase();
+    if !upper.starts_with("\\EFI\\") || normalized.contains("..") || normalized.contains('\0') {
+        anyhow::bail!("Loader must be an EFI path under \\EFI\\ (for example \\EFI\\refind\\refind_x64.efi)");
+    }
+    Ok(normalized)
+}
+
+async fn create_uefi_boot_entry(
+    name: String,
+    loader: String,
+    initrd: Option<String>,
+    options: Option<String>,
+    icon: Option<String>,
+    esp: Option<String>,
+) -> anyhow::Result<()> {
+    if std::env::consts::OS != "linux" { anyhow::bail!("UEFI boot-entry creation is supported on Linux only"); }
+    let esp = esp.ok_or_else(|| anyhow::anyhow!("--esp must identify an ESP partition, such as /dev/nvme0n1p1"))?;
+    let loader = normalize_efi_loader_path(&loader)?;
+    let probe = std::process::Command::new("lsblk")
+        .args(["--noheadings", "--output", "PKNAME,PARTN"])
+        .arg(&esp).output()?;
+    if !probe.status.success() { anyhow::bail!("Could not inspect ESP {}: {}", esp, String::from_utf8_lossy(&probe.stderr).trim()); }
+    let fields = String::from_utf8_lossy(&probe.stdout).split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    if fields.len() != 2 || fields[1].parse::<u32>().is_err() {
+        anyhow::bail!("{} is not a partition device; --esp must point to a partition", esp);
+    }
+    let disk = if fields[0].starts_with("/dev/") { fields[0].clone() } else { format!("/dev/{}", fields[0]) };
+    let partition = fields[1].clone();
+    let mut command = std::process::Command::new("efibootmgr");
+    command.args(["--create", "--disk"]).arg(&disk)
+        .args(["--part", &partition, "--label", &name, "--loader", &loader]);
+    let mut load_options = Vec::new();
+    if let Some(initrd) = initrd { load_options.push(format!("initrd={}", initrd.replace('/', "\\"))); }
+    if let Some(options) = options { load_options.push(options); }
+    if !load_options.is_empty() { command.arg("--unicode").arg(load_options.join(" ")); }
+    let output = command.output()?;
+    if !output.status.success() {
+        anyhow::bail!("efibootmgr could not create the entry: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    if icon.is_some() {
+        eprintln!("Note: the icon option is not part of UEFI NVRAM entries and was not applied. Configure icons in refind.conf instead.");
+    }
+    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+    Ok(())
+}
+
 async fn cmd_entry(command: EntryCommands) -> anyhow::Result<()> {
     let mut manager = EspManager::new();
-    let esps = manager.scan().await?;
-
     match command {
         EntryCommands::List => {
-            println!("=== Boot Entries ===");
-            for esp in &esps {
-                if !esp.boot_entries.is_empty() {
-                    println!("\nESP: {}p{}", esp.device, esp.partition_number);
-                    for entry in &esp.boot_entries {
-                        println!("  Boot{:04X}: {} -> {} {}",
-                            entry.boot_num, entry.label, entry.path,
-                            if entry.is_active { "*" } else { "" }
-                        );
-                    }
-                }
+            let entries = manager.get_boot_entries().await?;
+            println!("=== UEFI Boot Entries ===");
+            for entry in entries {
+                println!("  Boot{:04X}{}: {} -> {}", entry.boot_num,
+                    if entry.is_active { "*" } else { " " }, entry.label, entry.path);
             }
         }
-        EntryCommands::Add { name, loader, initrd, options, icon, esp: _ } => {
-            println!("Adding boot entry: {}", name);
-            println!("  Loader: {}", loader);
-            if let Some(i) = initrd { println!("  Initrd: {}", i); }
-            if let Some(o) = options { println!("  Options: {}", o); }
-            if let Some(i) = icon { println!("  Icon: {}", i); }
+        EntryCommands::Add { name, loader, initrd, options, icon, esp } => {
+            create_uefi_boot_entry(name, loader, initrd, options, icon, esp).await?;
         }
         EntryCommands::Remove { boot_num } => {
             manager.delete_boot_entry(boot_num).await?;
-            println!("Deleted boot entry Boot{:04X}", boot_num);
+            println!("Deleted UEFI boot entry Boot{:04X}", boot_num);
         }
         EntryCommands::SetDefault { boot_num } => {
             let entries = manager.get_boot_entries().await?;
-            let mut order: Vec<u16> = entries.iter().map(|e| e.boot_num).collect();
-            if let Some(pos) = order.iter().position(|&n| n == boot_num) {
-                order.remove(pos);
-                order.insert(0, boot_num);
-                manager.set_boot_order(&order).await?;
-                println!("Set Boot{:04X} as default", boot_num);
+            if !entries.iter().any(|entry| entry.boot_num == boot_num) {
+                anyhow::bail!("UEFI boot entry Boot{:04X} does not exist", boot_num);
             }
+            let mut order: Vec<u16> = entries.iter().map(|entry| entry.boot_num).collect();
+            order.retain(|number| *number != boot_num);
+            order.insert(0, boot_num);
+            manager.set_boot_order(&order).await?;
+            println!("Set Boot{:04X} as first boot option", boot_num);
         }
     }
-
     Ok(())
 }
 
@@ -459,8 +499,10 @@ async fn cmd_kernel(command: KernelCommands) -> anyhow::Result<()> {
                 if let Some(fb) = &kernel.fallback_initramfs {
                     println!("    fallback: {}", fb.display());
                 }
-                if kernel.is_signed {
-                    println!("    [SIGNED]");
+                match kernel.is_signed {
+                    Some(true) => println!("    Signature: verified as signed"),
+                    Some(false) => println!("    Signature: unsigned"),
+                    None => println!("    Signature: unknown (not checked)"),
                 }
             }
         }
@@ -469,7 +511,7 @@ async fn cmd_kernel(command: KernelCommands) -> anyhow::Result<()> {
             println!("Found {} kernel(s)", kernels.len());
         }
         KernelCommands::GenerateEntries { esp: _ } => {
-            println!("Generating rEFInd entries from kernels...");
+            anyhow::bail!("Automatic rEFInd config generation is not implemented yet; no files were changed");
         }
     }
 
@@ -478,15 +520,9 @@ async fn cmd_kernel(command: KernelCommands) -> anyhow::Result<()> {
 
 async fn cmd_theme(command: ThemeCommands) -> anyhow::Result<()> {
     match command {
-        ThemeCommands::List => {
-            println!("=== Themes ===");
-        }
-        ThemeCommands::Install { source } => {
-            println!("Installing theme from {}", source.display());
-        }
-        ThemeCommands::Remove { name } => {
-            println!("Removing theme: {}", name);
-        }
+        ThemeCommands::List => anyhow::bail!("Theme discovery is not implemented yet"),
+        ThemeCommands::Install { source } => anyhow::bail!("Theme installation is not implemented yet (source: {})", source.display()),
+        ThemeCommands::Remove { name } => anyhow::bail!("Theme removal is not implemented yet (name: {})", name),
     }
     Ok(())
 }
@@ -520,7 +556,7 @@ async fn cmd_config(command: ConfigCommands) -> anyhow::Result<()> {
             }
         }
         ConfigCommands::Edit => {
-            println!("Opening editor... (not implemented)");
+            anyhow::bail!("Interactive configuration editing is not implemented yet; use a text editor to avoid accidental config loss");
         }
     }
 
@@ -535,8 +571,8 @@ async fn cmd_secure_boot(command: SecureBootCommands) -> anyhow::Result<()> {
 
             println!("=== Secure Boot Status ===");
             println!("State: {:?}", status.state);
-            println!("Setup Mode: {}", status.setup_mode);
-            println!("Secure Boot Enabled: {}", status.secure_boot_enabled);
+            println!("Setup Mode: {}", status.setup_mode.map(|value| if value { "Enabled" } else { "Disabled" }).unwrap_or("Unknown"));
+            println!("Secure Boot Enabled: {}", status.secure_boot_enabled.map(|value| if value { "Enabled" } else { "Disabled" }).unwrap_or("Unknown"));
             println!("PK: {}", if status.pk.is_some() { "Enrolled" } else { "Not enrolled" });
             println!("KEK Count: {}", status.kek.len());
             println!("db Count: {}", status.db.len());
@@ -545,19 +581,15 @@ async fn cmd_secure_boot(command: SecureBootCommands) -> anyhow::Result<()> {
         }
         SecureBootCommands::Enroll { key, password } => {
             let manager = MokManager::new();
-            let pass = password.unwrap_or_else(|| {
-                rpassword::prompt_password("MOK Password: ").unwrap()
-            });
-            manager.enroll_key(&key, &pass).await?;
-            println!("Key enrolled successfully");
+            let _ = password;
+            manager.enroll_key(&key, "").await?;
+            println!("MOK enrollment request queued. Complete enrollment in the firmware MOK screen during the next boot.");
         }
         SecureBootCommands::Remove { key, password } => {
             let manager = MokManager::new();
-            let pass = password.unwrap_or_else(|| {
-                rpassword::prompt_password("MOK Password: ").unwrap()
-            });
-            manager.delete_key(&key, &pass).await?;
-            println!("Key removed successfully");
+            let _ = password;
+            manager.delete_key(&key, "").await?;
+            println!("MOK deletion request queued. Complete the confirmation in the firmware MOK screen during the next boot.");
         }
         SecureBootCommands::GenerateKey { name, output, algorithm: _ } => {
             let manager = MokManager::new();
@@ -605,33 +637,30 @@ async fn cmd_secure_boot(command: SecureBootCommands) -> anyhow::Result<()> {
 }
 
 async fn cmd_install(
-    _esp: Option<String>,
+    esp: Option<String>,
     arch: String,
     source: Option<PathBuf>,
     drivers: Vec<String>,
     no_boot_entry: bool,
 ) -> anyhow::Result<()> {
-    println!("Installing rEFInd ({})...", arch);
-    println!("Source: {}", source.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "/usr/share/refind (default)".to_string()));
-    println!("Drivers: {:?}", drivers);
-    println!("Create boot entry: {}", !no_boot_entry);
-    Ok(())
+    let _ = (esp, arch, source, drivers, no_boot_entry);
+    anyhow::bail!("rEFInd installation is not implemented yet; no system files were changed")
 }
 
 async fn cmd_backup(
-    _output: Option<PathBuf>,
-    _config_only: bool,
-    _esp_only: bool,
+    output: Option<PathBuf>,
+    config_only: bool,
+    esp_only: bool,
 ) -> anyhow::Result<()> {
-    println!("Creating backup...");
-    Ok(())
+    let _ = (output, config_only, esp_only);
+    anyhow::bail!("Backup creation is not implemented yet; no backup was created")
 }
 
 async fn cmd_restore(
     backup: PathBuf,
-    _config_only: bool,
-    _esp_only: bool,
+    config_only: bool,
+    esp_only: bool,
 ) -> anyhow::Result<()> {
-    println!("Restoring from {}", backup.display());
-    Ok(())
+    let _ = (backup, config_only, esp_only);
+    anyhow::bail!("Restore is not implemented yet; no system files were changed")
 }
