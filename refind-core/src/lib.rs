@@ -97,7 +97,8 @@ pub struct SystemInfo {
     pub kernel_version: String,
     pub architecture: String,
     pub boot_mode: BootMode,
-    pub secure_boot: bool,
+    /// None means firmware Secure Boot state could not be read.
+    pub secure_boot: Option<bool>,
     pub distro: Option<String>,
     pub distro_version: Option<String>,
     pub distro_id: Option<String>,
@@ -146,6 +147,8 @@ impl SystemInfo {
         let distro_id = os_release.as_ref().and_then(|release| release.id.clone());
         let cpu = read_cpu_info();
         let memory = read_memory_info();
+        let disks = if os == "linux" { read_disk_info().unwrap_or_default() } else { Vec::new() };
+        let secure_boot = if os == "linux" { read_secure_boot_enabled() } else { None };
         let refind_path = if os == "linux" { detect_refind_path() } else { None };
 
         Ok(Self {
@@ -161,7 +164,7 @@ impl SystemInfo {
             },
             architecture,
             boot_mode: detect_efi_mode_for_platform(os),
-            secure_boot: false,
+            secure_boot,
             distro: Some(distro_name),
             distro_version: Some(distro_version.clone().unwrap_or_else(|| match os {
                 "windows" => "Unknown".to_owned(),
@@ -173,7 +176,7 @@ impl SystemInfo {
             refind_installed: refind_path.is_some(),
             refind_version: None,
             refind_path,
-            disks: Vec::new(),
+            disks,
         })
     }
 }
@@ -192,7 +195,9 @@ fn scan_lsblk_esp(output: &str) -> anyhow::Result<Vec<EspInfo>> {
         let kind = device.get("type").and_then(|t| t.as_str()).unwrap_or_default();
         let size = device.get("size").and_then(|s| s.as_str()).unwrap_or("0");
         let fstype = device.get("fstype").and_then(|f| f.as_str()).unwrap_or_default();
+        let parttype = device.get("parttype").and_then(|v| v.as_str()).unwrap_or_default();
         let uuid = device.get("uuid").and_then(|u| u.as_str()).unwrap_or_default();
+        let part_uuid = device.get("partuuid").and_then(|u| u.as_str()).unwrap_or_default();
         let label = device.get("label").and_then(|l| l.as_str()).unwrap_or_default();
         let mountpoints = device
             .get("mountpoints")
@@ -207,10 +212,17 @@ fn scan_lsblk_esp(output: &str) -> anyhow::Result<Vec<EspInfo>> {
             })
             .unwrap_or_default();
 
-        let is_esp = matches!(fstype.to_ascii_lowercase().as_str(), "vfat" | "fat32" | "fat16" | "exfat")
-            || mountpoints.iter().any(|m| m.contains("/boot/efi") || m.contains("EFI"));
+        const EFI_SYSTEM_PARTITION_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        let is_efi_mount = mountpoints.iter().any(|mount| {
+            let normalized = mount.trim_end_matches('/');
+            matches!(normalized, "/boot/efi" | "/efi" | "/boot")
+        });
+        let is_fat = matches!(fstype.to_ascii_lowercase().as_str(), "vfat" | "fat" | "fat32" | "fat16");
+        let is_esp = parttype.eq_ignore_ascii_case(EFI_SYSTEM_PARTITION_GUID)
+            || (is_fat && is_efi_mount);
 
-        if kind != "part" && !is_esp {
+        // A normal data partition must never be presented as an EFI System Partition.
+        if kind != "part" || !is_esp {
             continue;
         }
 
@@ -222,13 +234,13 @@ fn scan_lsblk_esp(output: &str) -> anyhow::Result<Vec<EspInfo>> {
 
         esps.push(EspInfo {
             device: if name.starts_with("/dev/") { name.to_string() } else { format!("/dev/{}", name) },
-            partition_number: name.rsplit('p').next_back().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0),
+            partition_number: trailing_partition_number(name),
             size_bytes: parse_size_to_bytes(size),
             free_bytes: 0,
             filesystem: fstype.to_string(),
             label: if label.is_empty() { None } else { Some(label.to_string()) },
             uuid: uuid.to_string(),
-            part_uuid: uuid.to_string(),
+            part_uuid: if part_uuid.is_empty() { uuid.to_string() } else { part_uuid.to_string() },
             is_system_esp: mount_point.as_ref().is_some_and(|mp| mp.to_string_lossy().contains("/boot/efi")),
             has_refind: mount_point.as_ref().is_some_and(|mp| mp.join("EFI/refind").exists()),
             refind_path: mount_point.as_ref().map(|mp| mp.join("EFI/refind")),
@@ -242,19 +254,32 @@ fn scan_lsblk_esp(output: &str) -> anyhow::Result<Vec<EspInfo>> {
 
 fn parse_size_to_bytes(value: &str) -> u64 {
     let trimmed = value.trim();
-    let number = trimmed
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>();
-    let numeric = number.parse::<u64>().unwrap_or(0);
-
-    match trimmed.chars().rev().next() {
-        Some('K') => numeric * 1024,
-        Some('M') => numeric * 1024 * 1024,
-        Some('G') => numeric * 1024 * 1024 * 1024,
-        Some('T') => numeric * 1024 * 1024 * 1024 * 1024,
-        _ => numeric,
+    if trimmed.is_empty() {
+        return 0;
     }
+    let split_at = trimmed
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(trimmed.len());
+    let (number, suffix) = trimmed.split_at(split_at);
+    let Ok(amount) = number.parse::<f64>() else { return 0; };
+    if !amount.is_finite() || amount < 0.0 {
+        return 0;
+    }
+    let multiplier = match suffix.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1.0,
+        "K" | "KB" | "KIB" => 1024.0,
+        "M" | "MB" | "MIB" => 1024.0_f64.powi(2),
+        "G" | "GB" | "GIB" => 1024.0_f64.powi(3),
+        "T" | "TB" | "TIB" => 1024.0_f64.powi(4),
+        _ => return 0,
+    };
+    let bytes = amount * multiplier;
+    if bytes >= u64::MAX as f64 { u64::MAX } else { bytes.round() as u64 }
+}
+
+fn trailing_partition_number(device_name: &str) -> u32 {
+    let reversed: String = device_name.chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+    reversed.chars().rev().collect::<String>().parse().unwrap_or(0)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -459,10 +484,11 @@ fn parse_os_release(content: &str) -> anyhow::Result<OsRelease> {
 }
 
 fn read_os_release() -> Option<OsRelease> {
-    let paths = ["/etc/os-release", "/usr/lib/os-release"];
-    for path in paths {
-        let value = std::fs::read_to_string(path).ok()?;
-        return parse_os_release(&value).ok();
+    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+        let Ok(value) = std::fs::read_to_string(path) else { continue; };
+        if let Ok(release) = parse_os_release(&value) {
+            return Some(release);
+        }
     }
     None
 }
@@ -519,6 +545,81 @@ fn read_cpu_info() -> CpuInfo {
         cores: cores.max(1),
         threads: threads.max(1),
     }
+}
+
+fn read_secure_boot_enabled() -> Option<bool> {
+    let value = read_efi_variable("SecureBoot")?;
+    value.first().map(|byte| *byte == 1)
+}
+
+fn read_efi_variable(variable_name: &str) -> Option<Vec<u8>> {
+    let directory = std::fs::read_dir("/sys/firmware/efi/efivars").ok()?;
+    for entry in directory.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&format!("{variable_name}-")) {
+            let bytes = std::fs::read(entry.path()).ok()?;
+            // efivarfs prepends four bytes of EFI variable attributes.
+            return bytes.get(4..).map(|payload| payload.to_vec());
+        }
+    }
+    None
+}
+
+fn read_disk_info() -> anyhow::Result<Vec<DiskInfo>> {
+    let output = std::process::Command::new("lsblk")
+        .args(["--json", "--bytes", "--output", "NAME,TYPE,SIZE,MODEL,RM,FSTYPE,UUID,PARTUUID,PARTTYPE,LABEL,MOUNTPOINTS"])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("lsblk failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let devices = value.get("blockdevices").and_then(|items| items.as_array()).cloned().unwrap_or_default();
+    let mut disks = Vec::new();
+    for device in devices {
+        let kind = device.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+        if kind != "disk" {
+            continue;
+        }
+        let name = device.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+        let children = device.get("children").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut partitions = Vec::new();
+        for child in children {
+            if child.get("type").and_then(|v| v.as_str()) != Some("part") {
+                continue;
+            }
+            let child_name = child.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            let fstype = child.get("fstype").and_then(|v| v.as_str()).unwrap_or_default();
+            let parttype = child.get("parttype").and_then(|v| v.as_str()).unwrap_or_default();
+            let uuid = child.get("uuid").and_then(|v| v.as_str()).unwrap_or_default();
+            let partuuid = child.get("partuuid").and_then(|v| v.as_str()).unwrap_or_default();
+            let mountpoints = child.get("mountpoints").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let mount_point = mountpoints.iter().filter_map(|v| v.as_str()).find(|v| !v.is_empty()).map(PathBuf::from);
+            let is_efi_mount = mountpoints.iter().filter_map(|v| v.as_str()).any(|mount| matches!(mount.trim_end_matches('/'), "/boot/efi" | "/efi" | "/boot"));
+            let is_fat = matches!(fstype.to_ascii_lowercase().as_str(), "vfat" | "fat" | "fat32" | "fat16");
+            let is_esp = parttype.eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b") || (is_fat && is_efi_mount);
+            partitions.push(PartitionInfo {
+                device: if child_name.starts_with("/dev/") { child_name.to_owned() } else { format!("/dev/{child_name}") },
+                partition_number: trailing_partition_number(child_name),
+                size_bytes: parse_size_to_bytes(child.get("size").and_then(|v| v.as_str()).unwrap_or("0")),
+                free_bytes: 0,
+                filesystem: fstype.to_owned(),
+                label: child.get("label").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned),
+                uuid: uuid.to_owned(),
+                part_uuid: if partuuid.is_empty() { uuid.to_owned() } else { partuuid.to_owned() },
+                is_esp,
+                mount_point,
+            });
+        }
+        let removable = device.get("rm").and_then(|v| v.as_bool()).unwrap_or(false);
+        disks.push(DiskInfo {
+            device: if name.starts_with("/dev/") { name.to_owned() } else { format!("/dev/{name}") },
+            model: device.get("model").and_then(|v| v.as_str()).unwrap_or_default().trim().to_owned(),
+            size_bytes: parse_size_to_bytes(device.get("size").and_then(|v| v.as_str()).unwrap_or("0")),
+            type_: if removable { DiskType::Removable } else { DiskType::Disk },
+            partitions,
+        });
+    }
+    Ok(disks)
 }
 
 fn read_memory_info() -> MemoryInfo {
@@ -630,17 +731,16 @@ impl EspManager {
     }
 
     pub async fn scan(&self) -> anyhow::Result<Vec<EspInfo>> {
-        let output = std::process::Command::new("lsblk")
-            .args(["-J", "-o", "NAME,TYPE,SIZE,FSTYPE,UUID,LABEL,MOUNTPOINTS"])
-            .output();
-
-        match output {
-            Ok(result) if result.status.success() => {
-                let stdout = String::from_utf8_lossy(&result.stdout).to_string();
-                scan_lsblk_esp(&stdout)
-            }
-            _ => Ok(Vec::new()),
+        if std::env::consts::OS != "linux" {
+            anyhow::bail!("ESP discovery is currently supported on Linux only");
         }
+        let result = std::process::Command::new("lsblk")
+            .args(["--json", "--bytes", "--output", "NAME,TYPE,SIZE,FSTYPE,UUID,PARTUUID,PARTTYPE,LABEL,MOUNTPOINTS"])
+            .output()?;
+        if !result.status.success() {
+            anyhow::bail!("lsblk failed: {}", String::from_utf8_lossy(&result.stderr).trim());
+        }
+        scan_lsblk_esp(&String::from_utf8_lossy(&result.stdout))
     }
 
     pub async fn mount(&mut self, _esp: &EspInfo, _mount_point: &Path) -> anyhow::Result<()> {
@@ -831,11 +931,21 @@ mod tests {
                 {
                     "name": "nvme0n1p1",
                     "type": "part",
-                    "size": "512M",
+                    "size": "536870912",
                     "fstype": "vfat",
+                    "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
                     "uuid": "1234",
+                    "partuuid": "abcd-ef01",
                     "label": "EFI",
                     "mountpoints": ["/boot/efi"]
+                },
+                {
+                    "name": "nvme0n1p2",
+                    "type": "part",
+                    "size": "107374182400",
+                    "fstype": "ext4",
+                    "uuid": "5678",
+                    "mountpoints": ["/"]
                 }
             ]
         }"#;
@@ -844,6 +954,21 @@ mod tests {
         assert_eq!(esps.len(), 1);
         assert_eq!(esps[0].device, "/dev/nvme0n1p1");
         assert!(esps[0].is_system_esp);
+        assert_eq!(esps[0].part_uuid, "abcd-ef01");
+        assert_eq!(esps[0].partition_number, 1);
+    }
+
+    #[test]
+    fn size_parser_handles_decimal_and_byte_values() {
+        assert_eq!(parse_size_to_bytes("1.5G"), 1_610_612_736);
+        assert_eq!(parse_size_to_bytes("536870912"), 536_870_912);
+        assert_eq!(parse_size_to_bytes("unknown"), 0);
+    }
+
+    #[test]
+    fn trailing_partition_number_supports_sata_and_nvme_names() {
+        assert_eq!(trailing_partition_number("sda12"), 12);
+        assert_eq!(trailing_partition_number("nvme0n1p3"), 3);
     }
 
     #[test]
