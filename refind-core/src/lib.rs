@@ -235,7 +235,7 @@ fn scan_lsblk_esp(output: &str) -> anyhow::Result<Vec<EspInfo>> {
         esps.push(EspInfo {
             device: if name.starts_with("/dev/") { name.to_string() } else { format!("/dev/{}", name) },
             partition_number: trailing_partition_number(name),
-            size_bytes: parse_size_to_bytes(size),
+            size_bytes: json_size_to_bytes(device.get("size")),
             free_bytes: 0,
             filesystem: fstype.to_string(),
             label: if label.is_empty() { None } else { Some(label.to_string()) },
@@ -275,6 +275,11 @@ fn parse_size_to_bytes(value: &str) -> u64 {
     };
     let bytes = amount * multiplier;
     if bytes >= u64::MAX as f64 { u64::MAX } else { bytes.round() as u64 }
+}
+
+fn json_size_to_bytes(value: Option<&serde_json::Value>) -> u64 {
+    let Some(value) = value else { return 0; };
+    value.as_u64().or_else(|| value.as_str().map(parse_size_to_bytes)).unwrap_or(0)
 }
 
 fn trailing_partition_number(device_name: &str) -> u32 {
@@ -600,7 +605,7 @@ fn read_disk_info() -> anyhow::Result<Vec<DiskInfo>> {
             partitions.push(PartitionInfo {
                 device: if child_name.starts_with("/dev/") { child_name.to_owned() } else { format!("/dev/{child_name}") },
                 partition_number: trailing_partition_number(child_name),
-                size_bytes: parse_size_to_bytes(child.get("size").and_then(|v| v.as_str()).unwrap_or("0")),
+                size_bytes: json_size_to_bytes(child.get("size")),
                 free_bytes: 0,
                 filesystem: fstype.to_owned(),
                 label: child.get("label").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned),
@@ -614,7 +619,7 @@ fn read_disk_info() -> anyhow::Result<Vec<DiskInfo>> {
         disks.push(DiskInfo {
             device: if name.starts_with("/dev/") { name.to_owned() } else { format!("/dev/{name}") },
             model: device.get("model").and_then(|v| v.as_str()).unwrap_or_default().trim().to_owned(),
-            size_bytes: parse_size_to_bytes(device.get("size").and_then(|v| v.as_str()).unwrap_or("0")),
+            size_bytes: json_size_to_bytes(device.get("size")),
             type_: if removable { DiskType::Removable } else { DiskType::Disk },
             partitions,
         });
@@ -707,19 +712,22 @@ impl RefindConfig {
                 config.extra_entries.push(line.to_owned());
                 continue;
             }
-            if let Some(value) = trimmed.strip_prefix("timeout").and_then(|v| v.trim_start().strip_prefix(|c: char| c.is_whitespace())) {
-                if let Ok(timeout) = value.trim().parse::<u32>() {
-                    config.timeout = timeout;
-                } else {
+            let mut tokens = trimmed.split_whitespace();
+            let directive = tokens.next().unwrap_or_default();
+            let value = trimmed.get(directive.len()..).unwrap_or_default().trim();
+            match directive {
+                "timeout" => match value.parse::<u32>() {
+                    Ok(timeout) => config.timeout = timeout,
+                    Err(_) => config.extra_entries.push(line.to_owned()),
+                },
+                "default_selection" => config.default_selection = strip_quotes(value),
+                "showtools" => {
+                    config.show_tools = value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect();
+                }
+                _ => {
+                    // Preserve menuentry blocks and settings this version does not understand.
                     config.extra_entries.push(line.to_owned());
                 }
-            } else if let Some(value) = trimmed.strip_prefix("default_selection").and_then(|v| v.trim_start().strip_prefix(|c: char| c.is_whitespace())) {
-                config.default_selection = strip_quotes(value.trim());
-            } else if let Some(value) = trimmed.strip_prefix("showtools").and_then(|v| v.trim_start().strip_prefix(|c: char| c.is_whitespace())) {
-                config.show_tools = value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect();
-            } else {
-                // Preserve menuentry blocks and settings this version does not understand.
-                config.extra_entries.push(line.to_owned());
             }
         }
         Ok(config)
@@ -1084,6 +1092,7 @@ mod tests {
     fn size_parser_handles_decimal_and_byte_values() {
         assert_eq!(parse_size_to_bytes("1.5G"), 1_610_612_736);
         assert_eq!(parse_size_to_bytes("536870912"), 536_870_912);
+        assert_eq!(json_size_to_bytes(Some(&serde_json::json!(536870912u64))), 536_870_912);
         assert_eq!(parse_size_to_bytes("unknown"), 0);
     }
 
