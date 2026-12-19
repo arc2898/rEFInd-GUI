@@ -959,28 +959,73 @@ impl KernelManager {
 pub struct MokManager;
 
 impl MokManager {
-    pub fn new() -> Self {
-        Self
-    }
+    pub fn new() -> Self { Self }
 
     pub async fn get_status(&self) -> anyhow::Result<SecureBootStatus> {
-        Ok(SecureBootStatus::default())
+        let secure_boot = read_secure_boot_enabled();
+        let setup_mode = read_efi_variable("SetupMode").and_then(|value| value.first().copied()).map(|value| value == 1).unwrap_or(false);
+        let state = if setup_mode {
+            SecureBootState::SetupMode
+        } else {
+            match secure_boot {
+                Some(true) => SecureBootState::Enabled,
+                Some(false) => SecureBootState::Disabled,
+                None => SecureBootState::Unknown,
+            }
+        };
+        let mok_list = std::process::Command::new("mokutil").arg("--list-enrolled").output()
+            .ok().filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).lines()
+                .filter(|line| line.to_ascii_lowercase().contains("sha256 fingerprint"))
+                .map(str::trim).map(str::to_owned).collect())
+            .unwrap_or_default();
+        Ok(SecureBootStatus {
+            state,
+            setup_mode,
+            secure_boot_enabled: secure_boot.unwrap_or(false),
+            pk: read_efi_variable("PK").map(|_| "enrolled".to_owned()),
+            kek: read_efi_variable("KEK").map(|_| vec!["present".to_owned()]).unwrap_or_default(),
+            db: read_efi_variable("db").map(|_| vec!["present".to_owned()]).unwrap_or_default(),
+            dbx: read_efi_variable("dbx").map(|_| vec!["present".to_owned()]).unwrap_or_default(),
+            mok_list,
+        })
     }
 
-    pub async fn enroll_key(&self, _key: &Path, _password: &str) -> anyhow::Result<()> {
+    pub async fn enroll_key(&self, key: &Path, _password: &str) -> anyhow::Result<()> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("MOK enrollment is supported on Linux only"); }
+        if !key.is_file() { anyhow::bail!("MOK certificate does not exist: {}", key.display()); }
+        let output = std::process::Command::new("mokutil").arg("--import").arg(key).output()?;
+        if !output.status.success() { anyhow::bail!("mokutil --import failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
         Ok(())
     }
 
-    pub async fn delete_key(&self, _key: &Path, _password: &str) -> anyhow::Result<()> {
+    pub async fn delete_key(&self, key: &Path, _password: &str) -> anyhow::Result<()> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("MOK deletion is supported on Linux only"); }
+        if !key.is_file() { anyhow::bail!("MOK certificate does not exist: {}", key.display()); }
+        let output = std::process::Command::new("mokutil").arg("--delete").arg(key).output()?;
+        if !output.status.success() { anyhow::bail!("mokutil --delete failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
         Ok(())
     }
 
-    pub async fn generate_mok_key(
-        &self,
-        _output_dir: &Path,
-        _name: &str,
-    ) -> anyhow::Result<(PathBuf, PathBuf)> {
-        Ok((PathBuf::from("/tmp/mok.key"), PathBuf::from("/tmp/mok.der")))
+    pub async fn generate_mok_key(&self, output_dir: &Path, name: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("MOK generation is supported on Linux only"); }
+        let safe_name: String = name.chars().filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')).collect();
+        if safe_name.is_empty() || safe_name == "." || safe_name == ".." { anyhow::bail!("Key name must contain letters or numbers"); }
+        std::fs::create_dir_all(output_dir)?;
+        let private_key = output_dir.join(format!("{safe_name}.key"));
+        let certificate = output_dir.join(format!("{safe_name}.der"));
+        let subject = format!("/CN={safe_name}");
+        let output = std::process::Command::new("openssl")
+            .args(["req", "-new", "-x509", "-newkey", "rsa:2048", "-keyout"])
+            .arg(&private_key)
+            .args(["-outform", "DER", "-out"])
+            .arg(&certificate)
+            .args(["-nodes", "-days", "3650", "-subj", &subject])
+            .output()?;
+        if !output.status.success() {
+            anyhow::bail!("OpenSSL key generation failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok((private_key, certificate))
     }
 }
 
@@ -988,32 +1033,47 @@ impl MokManager {
 pub struct SbctlManager;
 
 impl SbctlManager {
-    pub fn new() -> Self {
-        Self
-    }
+    pub fn new() -> Self { Self }
 
     pub async fn is_available(&self) -> bool {
-        false
+        std::process::Command::new("sbctl").arg("--version").output()
+            .map(|output| output.status.success()).unwrap_or(false)
     }
 
     pub async fn get_status(&self) -> anyhow::Result<SbctlStatus> {
-        Ok(SbctlStatus::default())
+        let output = std::process::Command::new("sbctl").arg("status").output()?;
+        if !output.status.success() { anyhow::bail!("sbctl status failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
+        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        Ok(SbctlStatus {
+            installed: true,
+            setup_mode: text.lines().any(|line| line.contains("setup mode") && (line.contains("enabled") || line.contains("true"))),
+            secure_boot: text.lines().any(|line| line.contains("secure boot") && (line.contains("enabled") || line.contains("true"))),
+        })
     }
 
     pub async fn enroll_keys(&self) -> anyhow::Result<()> {
+        let output = std::process::Command::new("sbctl").arg("enroll-keys").output()?;
+        if !output.status.success() { anyhow::bail!("sbctl enroll-keys failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
         Ok(())
     }
 
     pub async fn create_keys(&self) -> anyhow::Result<()> {
+        let output = std::process::Command::new("sbctl").arg("create-keys").output()?;
+        if !output.status.success() { anyhow::bail!("sbctl create-keys failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
         Ok(())
     }
 
-    pub async fn sign_file(&self, _file: &Path) -> anyhow::Result<()> {
+    pub async fn sign_file(&self, file: &Path) -> anyhow::Result<()> {
+        if !file.is_file() { anyhow::bail!("File to sign does not exist: {}", file.display()); }
+        let output = std::process::Command::new("sbctl").arg("sign").arg("--save").arg(file).output()?;
+        if !output.status.success() { anyhow::bail!("sbctl sign failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
         Ok(())
     }
 
-    pub async fn verify_file(&self, _file: &Path) -> anyhow::Result<bool> {
-        Ok(true)
+    pub async fn verify_file(&self, file: &Path) -> anyhow::Result<bool> {
+        if !file.is_file() { anyhow::bail!("File to verify does not exist: {}", file.display()); }
+        let output = std::process::Command::new("sbctl").arg("verify").arg(file).output()?;
+        Ok(output.status.success())
     }
 }
 
