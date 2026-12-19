@@ -416,7 +416,7 @@ fn read_boot_dir_for_kernels() -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if filename.starts_with("vmlinuz") || filename.starts_with("initramfs") {
+            if filename.starts_with("vmlinuz") || filename.starts_with("kernel-") {
                 candidates.push(path);
             }
         }
@@ -691,20 +691,52 @@ fn detect_refind_path() -> Option<PathBuf> {
 pub struct RefindConfig {
     pub timeout: u32,
     pub default_selection: String,
+    /// Unrecognized directives and comments are retained so inspection does not discard them.
     pub extra_entries: Vec<String>,
-    pub show_tools: bool,
+    /// rEFInd expects a comma-separated list of tool names, not a boolean.
+    pub show_tools: Vec<String>,
 }
 
 impl RefindConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let _ = path;
-        Ok(Self::default())
+        let content = std::fs::read_to_string(path)?;
+        let mut config = Self::default();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                config.extra_entries.push(line.to_owned());
+                continue;
+            }
+            if let Some(value) = trimmed.strip_prefix("timeout").and_then(|v| v.trim_start().strip_prefix(|c: char| c.is_whitespace())) {
+                if let Ok(timeout) = value.trim().parse::<u32>() {
+                    config.timeout = timeout;
+                } else {
+                    config.extra_entries.push(line.to_owned());
+                }
+            } else if let Some(value) = trimmed.strip_prefix("default_selection").and_then(|v| v.trim_start().strip_prefix(|c: char| c.is_whitespace())) {
+                config.default_selection = strip_quotes(value.trim());
+            } else if let Some(value) = trimmed.strip_prefix("showtools").and_then(|v| v.trim_start().strip_prefix(|c: char| c.is_whitespace())) {
+                config.show_tools = value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect();
+            } else {
+                // Preserve menuentry blocks and settings this version does not understand.
+                config.extra_entries.push(line.to_owned());
+            }
+        }
+        Ok(config)
     }
 
     pub fn validate(&self) -> anyhow::Result<Vec<String>> {
         let mut warnings = Vec::new();
         if self.timeout == 0 {
-            warnings.push("Timeout is zero; boot menu may not appear".to_owned());
+            warnings.push("Timeout is zero; the boot menu may not remain visible".to_owned());
+        }
+        if self.default_selection.trim().is_empty() {
+            warnings.push("No default_selection is configured".to_owned());
+        }
+        for tool in &self.show_tools {
+            if tool.contains('\n') || tool.contains('\r') {
+                anyhow::bail!("showtools entries must not contain newline characters");
+            }
         }
         Ok(warnings)
     }
@@ -713,22 +745,40 @@ impl RefindConfig {
 impl std::fmt::Display for RefindConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "timeout {}", self.timeout)?;
-        writeln!(f, "default_selection {}", self.default_selection)?;
-        writeln!(f, "showtools {}", self.show_tools)?;
+        if !self.default_selection.is_empty() {
+            writeln!(f, "default_selection {}", self.default_selection)?;
+        }
+        if !self.show_tools.is_empty() {
+            writeln!(f, "showtools {}", self.show_tools.join(", "))?;
+        }
         for entry in &self.extra_entries {
-            writeln!(f, "load {}", entry)?;
+            writeln!(f, "{entry}")?;
         }
         Ok(())
     }
+}
+
+fn parse_efibootmgr_output(output: &str) -> Vec<BootEntry> {
+    output.lines().filter_map(|line| {
+        let rest = line.trim().strip_prefix("Boot")?;
+        let number_text = rest.get(..4)?;
+        let boot_num = u16::from_str_radix(number_text, 16).ok()?;
+        let mut details = rest.get(4..)?.trim_start();
+        let is_active = details.starts_with('*');
+        if is_active { details = details[1..].trim_start(); }
+        let label = details.split(" HD(").next().unwrap_or(details).trim().to_owned();
+        let path = details.find("File(").and_then(|start| {
+            details[start + 5..].find(')').map(|end| details[start + 5..start + 5 + end].to_owned())
+        }).unwrap_or_default();
+        Some(BootEntry { boot_num, label, path, is_active })
+    }).collect()
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct EspManager;
 
 impl EspManager {
-    pub fn new() -> Self {
-        Self
-    }
+    pub fn new() -> Self { Self }
 
     pub async fn scan(&self) -> anyhow::Result<Vec<EspInfo>> {
         if std::env::consts::OS != "linux" {
@@ -743,29 +793,98 @@ impl EspManager {
         scan_lsblk_esp(&String::from_utf8_lossy(&result.stdout))
     }
 
-    pub async fn mount(&mut self, _esp: &EspInfo, _mount_point: &Path) -> anyhow::Result<()> {
+    pub async fn mount(&mut self, esp: &EspInfo, mount_point: &Path) -> anyhow::Result<()> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("Mounting ESPs is supported on Linux only"); }
+        if esp.mount_point.as_deref() == Some(mount_point) {
+            anyhow::bail!("ESP {} is already mounted at {}", esp.device, mount_point.display());
+        }
+        std::fs::create_dir_all(mount_point)?;
+        let output = std::process::Command::new("mount").arg(&esp.device).arg(mount_point).output()?;
+        if !output.status.success() {
+            anyhow::bail!("mount failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
         Ok(())
     }
 
-    pub async fn unmount(&mut self, _mount_point: &Path) -> anyhow::Result<()> {
+    pub async fn unmount(&mut self, mount_point: &Path) -> anyhow::Result<()> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("Unmounting ESPs is supported on Linux only"); }
+        let output = std::process::Command::new("umount").arg(mount_point).output()?;
+        if !output.status.success() {
+            anyhow::bail!("umount failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
         Ok(())
     }
 
-    pub async fn delete_boot_entry(&mut self, _boot_num: u16) -> anyhow::Result<()> {
+    pub async fn delete_boot_entry(&mut self, boot_num: u16) -> anyhow::Result<()> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("UEFI boot entry management is supported on Linux only"); }
+        let exists = self.get_boot_entries().await?.iter().any(|entry| entry.boot_num == boot_num);
+        if !exists { anyhow::bail!("UEFI boot entry Boot{:04X} does not exist", boot_num); }
+        let output = std::process::Command::new("efibootmgr")
+            .args(["--bootnum", &format!("{boot_num:04X}"), "--delete-bootnum"]).output()?;
+        if !output.status.success() {
+            anyhow::bail!("efibootmgr could not delete Boot{:04X}: {}", boot_num, String::from_utf8_lossy(&output.stderr).trim());
+        }
         Ok(())
     }
 
     pub async fn get_boot_entries(&self) -> anyhow::Result<Vec<BootEntry>> {
-        Ok(Vec::new())
+        if std::env::consts::OS != "linux" { anyhow::bail!("UEFI boot entry discovery is supported on Linux only"); }
+        let output = std::process::Command::new("efibootmgr").arg("-v").output()?;
+        if !output.status.success() {
+            anyhow::bail!("efibootmgr failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(parse_efibootmgr_output(&String::from_utf8_lossy(&output.stdout)))
     }
 
-    pub async fn set_boot_order(&mut self, _order: &[u16]) -> anyhow::Result<()> {
+    pub async fn set_boot_order(&mut self, order: &[u16]) -> anyhow::Result<()> {
+        if std::env::consts::OS != "linux" { anyhow::bail!("UEFI boot-order management is supported on Linux only"); }
+        if order.is_empty() { anyhow::bail!("Boot order cannot be empty"); }
+        let mut unique = std::collections::BTreeSet::new();
+        if order.iter().any(|entry| !unique.insert(*entry)) { anyhow::bail!("Boot order contains duplicate entry numbers"); }
+        let available = self.get_boot_entries().await?;
+        for number in order {
+            if !available.iter().any(|entry| entry.boot_num == *number) {
+                anyhow::bail!("UEFI boot entry Boot{:04X} does not exist", number);
+            }
+        }
+        let boot_order = order.iter().map(|number| format!("{number:04X}")).collect::<Vec<_>>().join(",");
+        let output = std::process::Command::new("efibootmgr").args(["--bootorder", &boot_order]).output()?;
+        if !output.status.success() {
+            anyhow::bail!("efibootmgr could not set boot order: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
         Ok(())
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct KernelManager;
+
+fn initramfs_for_kernel(version: &str, kernel_path: &Path) -> (Vec<InitramfsEntry>, Option<PathBuf>) {
+    let kernel_name = kernel_path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let flavor = kernel_name.strip_prefix("vmlinuz-").or_else(|| kernel_name.strip_prefix("kernel-")).unwrap_or(version);
+    let candidates = [
+        format!("initramfs-{version}.img"),
+        format!("initramfs-{version}-fallback.img"),
+        format!("initramfs-{flavor}.img"),
+        format!("initramfs-{flavor}-fallback.img"),
+        format!("initrd.img-{version}"),
+        format!("initrd-{version}"),
+    ];
+    let mut entries = Vec::new();
+    let mut fallback = None;
+    for directory in [Path::new("/boot"), Path::new("/efi")] {
+        for name in &candidates {
+            let path = directory.join(name);
+            if !path.is_file() || entries.iter().any(|entry: &InitramfsEntry| entry.path == path) { continue; }
+            let size = std::fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
+            let is_fallback = name.contains("fallback");
+            let kind = if name.starts_with("initrd") { InitramfsType::Initrd } else { InitramfsType::Initramfs };
+            if is_fallback { fallback = Some(path.clone()); }
+            entries.push(InitramfsEntry { path, size, type_: kind });
+        }
+    }
+    (entries, fallback)
+}
 
 impl KernelManager {
     pub fn new() -> Self {
@@ -790,13 +909,14 @@ impl KernelManager {
             let vmlinuz = PathBuf::from("/lib/modules").join(&version).join("vmlinuz");
             if vmlinuz.exists() {
                 seen.insert(vmlinuz.clone());
+                let (initramfs, fallback_initramfs) = initramfs_for_kernel(&version, &vmlinuz);
                 kernels.push(KernelInfo {
                     distro: os_release.as_ref().map(|r| r.name.clone()),
                     version: version.clone(),
                     architecture: std::env::consts::ARCH.to_owned(),
                     vmlinuz,
-                    initramfs: Vec::new(),
-                    fallback_initramfs: None,
+                    initramfs,
+                    fallback_initramfs,
                     is_signed: false,
                 });
             }
@@ -811,13 +931,14 @@ impl KernelManager {
                 .and_then(|name| name.to_str())
                 .unwrap_or("unknown")
                 .replace("vmlinuz-", "");
+            let (initramfs, fallback_initramfs) = initramfs_for_kernel(&version, &candidate);
             kernels.push(KernelInfo {
                 distro: os_release.as_ref().map(|r| r.name.clone()),
                 version: version.clone(),
                 architecture: std::env::consts::ARCH.to_owned(),
                 vmlinuz: candidate,
-                initramfs: Vec::new(),
-                fallback_initramfs: None,
+                initramfs,
+                fallback_initramfs,
                 is_signed: false,
             });
         }
@@ -897,6 +1018,7 @@ mod tests {
         let cfg = RefindConfig::default();
         assert_eq!(cfg.timeout, 0);
         assert!(cfg.default_selection.is_empty());
+        assert!(cfg.show_tools.is_empty());
     }
 
     #[test]
@@ -969,6 +1091,18 @@ mod tests {
     fn trailing_partition_number_supports_sata_and_nvme_names() {
         assert_eq!(trailing_partition_number("sda12"), 12);
         assert_eq!(trailing_partition_number("nvme0n1p3"), 3);
+    }
+
+    #[test]
+    fn efibootmgr_parser_reads_entries_and_active_marker() {
+        let output = "BootCurrent: 0002\nBootOrder: 0002,0001\nBoot0001 Windows Boot Manager HD(1,GPT,abcd)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)\nBoot0002* Linux Boot Manager HD(1,GPT,ef01)/File(\\EFI\\refind\\refind_x64.efi)\n";
+        let entries = parse_efibootmgr_output(output);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].boot_num, 1);
+        assert_eq!(entries[0].label, "Windows Boot Manager");
+        assert_eq!(entries[1].boot_num, 2);
+        assert!(entries[1].is_active);
+        assert!(entries[1].path.contains("refind_x64.efi"));
     }
 
     #[test]
